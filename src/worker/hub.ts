@@ -37,6 +37,8 @@ export interface Live {
 	/** Heartbeats: time up to which minutes were attributed to monitor_daily, and the status they run on with. */
 	acct_at: number | null;
 	acct_status: number | null;
+	/** Heartbeats: message of the last ping if that ping reported a failure; cleared by the next success ping. */
+	ping_failure?: string | null;
 }
 
 export interface DayCounts {
@@ -159,6 +161,8 @@ function liveFromRow(m: MonitorRow): Live {
 		warned_expiry: m.warned_expiry,
 		acct_at: null,
 		acct_status: null,
+		// No column of its own in D1: a heartbeat that is down there stays down until a success ping.
+		ping_failure: m.type === "heartbeat" && m.status === "down" && !m.upside_down ? (m.last_message ?? "Job reported failure") : null,
 	};
 }
 
@@ -167,6 +171,7 @@ export function overlay(m: MonitorRow, l: Live | undefined): MonitorRow {
 	if (!l) return m;
 	const out = { ...m } as Record<string, unknown>;
 	for (const k of LIVE_KEYS) out[k] = l[k];
+	out.ping_failure = l.ping_failure ?? null;
 	return out as unknown as MonitorRow;
 }
 
@@ -691,7 +696,12 @@ export class Hub extends DurableObject<Env> {
 			if (skipped) console.warn(`subrequest budget exhausted: ${skipped} monitors deferred to next minute`);
 			let ran = 0;
 			const worker = async () => {
-				for (let m = queue.shift(); m; m = queue.shift()) {
+				for (let q = queue.shift(); q; q = queue.shift()) {
+					// Pings can land while this tick awaits other checks: judge a heartbeat on its state as of now.
+					const m = q.type === "heartbeat" ? overlay(q, this.live(q)) : q;
+					// A reported failure on a monitor with retries counts once per retry interval, not again on the
+					// tick right after the ping, so the job gets its chance to report success first.
+					if (m.type === "heartbeat" && m.ping_failure && m.status !== "down" && m.fail_streak > 0 && Date.now() - (m.last_check_at ?? 0) < m.retry_interval_s * 1000) continue;
 					try {
 						const raw = await runCheck(this.env, m, now, deps);
 						if (!raw) {
@@ -835,9 +845,16 @@ export class Hub extends DurableObject<Env> {
 			m = find();
 		}
 		if (!m) return { status: 404, body: { ok: false, error: "unknown token" } };
-		if (m.paused) return { status: 200, body: { ok: true, paused: true } };
-		this.roll(now);
 		const l = this.live(m);
+		if (m.paused) {
+			// Not recorded, but a success still ends a reported failure, or resuming would bring it back.
+			if (ok && action !== "start" && l.ping_failure) {
+				l.ping_failure = null;
+				await this.save();
+			}
+			return { status: 200, body: { ok: true, paused: true } };
+		}
+		this.roll(now);
 		if (action === "start") {
 			l.run_started_at = now;
 			if (l.status !== "down") l.status = "running";
@@ -845,10 +862,13 @@ export class Hub extends DurableObject<Env> {
 		} else {
 			const prev = l.last_ping_at;
 			const hadRun = l.run_started_at != null;
+			const prevFailure = l.ping_failure ?? null;
 			l.last_ping_at = now;
 			l.run_started_at = null;
+			// Ticks re-evaluate heartbeats every minute, so the failure has to outlive this request.
+			l.ping_failure = ok ? null : message || "Job reported failure";
 			await this.record(m, { ok, latency_ms: latency, message }, this.maintenance(now).monitors.has(m.id), now);
-			if (hadRun || this.pingNeedsSave(m, prev, now)) this.mustSave = true;
+			if (hadRun || l.ping_failure !== prevFailure || this.pingNeedsSave(m, prev, now)) this.mustSave = true;
 		}
 		await this.persist(now);
 		return { status: 200, body: { ok: true } };

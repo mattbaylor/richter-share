@@ -87,7 +87,7 @@ Rotating the system's token also stops the companion: re-run the install command
 
 ## Heartbeats
 
-Create a **Heartbeat** monitor and have your job call its ping URL, `https://<publicHost>/ping/<token>` (`/start`, `/fail` or `/<exit code>` suffixes work too, as does Uptime Kuma's `?status=up&msg=&ping=`). Treat the token like a password.
+Create a **Heartbeat** monitor and have your job call its ping URL, `https://<publicHost>/ping/<token>` (`/start`, `/fail` or `/<exit code>` suffixes work too, as does Uptime Kuma's `?status=up&msg=&ping=`). After a reported failure the monitor stays down until the job reports success. Treat the token like a password.
 
 ## Migrating from Uptime Robot
 

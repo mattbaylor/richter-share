@@ -135,6 +135,92 @@ describe("Hub", () => {
 		expect(ups).toHaveLength(1);
 	});
 
+	const sent = (status: string) => vi.mocked(notify).mock.calls.filter((c) => (c[2] as { status: string }).status === status);
+
+	it("keeps a heartbeat that reported a failure down until it reports success", async () => {
+		d1.sql.prepare(`UPDATE monitors SET config = '{"period_s":3600,"grace_s":300}' WHERE id = 'hb'`).run();
+		await hubObj.reload({ reseed: true });
+		await minute(2, true);
+		await hubObj.ping("tok", "fail", false, "disk full", null);
+		for (let i = 0; i < 5; i++) {
+			hubObj = make(); // evicted between ticks: the failure must come back from storage
+			await minute(1);
+		}
+		await hubObj.checkNow(["hb"]);
+		await hubObj.ping("tok", "start", true, null, null);
+		await minute(2);
+		await hubObj.reload({ reseed: true }); // rebuilt from D1
+		await minute(2);
+		const l = (await hubObj.monitorState("hb")).live!;
+		expect([l.status, l.last_message]).toEqual(["down", "disk full"]);
+		expect([sent("down").length, sent("up").length]).toEqual([1, 0]);
+		await minute(70); // well past period + grace: still the same outage
+		expect(incidents()).toHaveLength(1);
+		expect(incidents()[0].resolved_at).toBeNull();
+
+		await hubObj.ping("tok", "", true, "Ping received", null);
+		hubObj = make();
+		await minute(3);
+		expect(mon().status).toBe("up");
+		expect(incidents()[0].resolved_at).not.toBeNull();
+		expect([sent("down").length, sent("up").length]).toEqual([1, 1]);
+	});
+
+	it("counts a reported failure once per retry interval", async () => {
+		d1.sql.prepare(`UPDATE monitors SET config = '{"period_s":3600,"grace_s":300}', retries = 1 WHERE id = 'hb'`).run();
+		await hubObj.reload({ reseed: true });
+		await minute(2, true);
+		vi.advanceTimersByTime(30_000);
+		await hubObj.ping("tok", "fail", false, "blip", null);
+		vi.advanceTimersByTime(30_000);
+		await hubObj.tick(Date.now()); // 30 s after the failure: no second strike yet
+		expect((await hubObj.monitorState("hb")).live?.status).toBe("up");
+		await hubObj.ping("tok", "", true, null, null);
+		await minute(3);
+		expect(sent("down")).toHaveLength(0);
+
+		await hubObj.ping("tok", "fail", false, "broken", null);
+		await minute(1); // the job stayed silent for a full retry interval
+		expect((await hubObj.monitorState("hb")).live?.status).toBe("down");
+		expect([sent("down").length, sent("up").length]).toEqual([1, 0]);
+	});
+
+	it("does not overrule a failure ping that lands while a tick is running", async () => {
+		await minute(2, true);
+		// Ten HTTP checks fill every worker, so the heartbeat waits its turn with a copy taken before the ping.
+		const ins = d1.sql.prepare(
+			`INSERT INTO monitors(id, name, type, config, interval_s, retries, retry_interval_s, timeout_ms, next_check_at, created_at, status)
+			 VALUES (?, ?, 'http', '{"url":"https://example.com"}', 60, 0, 60, 10000, 1, ?, 'pending')`,
+		);
+		for (let i = 0; i < 10; i++) ins.run(`w${i}`, `w${i}`, T0);
+		await hubObj.reload({});
+		let failed: Promise<unknown> | null = null;
+		vi.stubGlobal("fetch", async () => {
+			await (failed ??= hubObj.ping("tok", "fail", false, "disk full", null));
+			return new Response("ok");
+		});
+		try {
+			await minute(1);
+		} finally {
+			vi.unstubAllGlobals();
+		}
+		expect(failed).not.toBeNull();
+		expect((await hubObj.monitorState("hb")).live?.status).toBe("down");
+		expect(sent("up")).toHaveLength(0);
+	});
+
+	it("lets a success ping end a reported failure while the monitor is paused", async () => {
+		await minute(2, true);
+		await hubObj.ping("tok", "fail", false, "disk full", null);
+		d1.sql.prepare("UPDATE monitors SET paused = 1 WHERE id = 'hb'").run();
+		await hubObj.reload({});
+		await hubObj.ping("tok", "", true, null, null);
+		d1.sql.prepare("UPDATE monitors SET paused = 0 WHERE id = 'hb'").run();
+		await hubObj.reload({ reset: { hb: { status: "pending", fail_streak: 0 } } });
+		await minute(1);
+		expect((await hubObj.monitorState("hb")).live?.status).toBe("up");
+	});
+
 	it("drops an outbox entry D1 rejects instead of blocking every later write", async () => {
 		await minute(3, true);
 		// A replayed incident INSERT whose row already exists (the batch wrote it, the snapshot did not see that).

@@ -29,6 +29,8 @@ export interface MonitorRow {
 	last_message: string | null;
 	push_token: string | null;
 	last_ping_at: number | null;
+	/** Hub state, not a D1 column: set while a heartbeat's last ping reported a failure. */
+	ping_failure?: string | null;
 	run_started_at: number | null;
 	domain_expires_at: number | null;
 	warned_expiry: number | null;
@@ -74,7 +76,7 @@ export async function latestContainers(env: Env, systemId: string): Promise<{ cr
 /** Run the type-specific check. Returns null when there is nothing to record (e.g. waiting for first data). */
 export async function runCheck(
 	env: Env,
-	m: Pick<MonitorRow, "id" | "type" | "config" | "timeout_ms" | "last_ping_at" | "run_started_at" | "created_at">,
+	m: Pick<MonitorRow, "id" | "type" | "config" | "timeout_ms" | "last_ping_at" | "ping_failure" | "run_started_at" | "created_at">,
 	now = Date.now(),
 	deps: CheckDeps = {},
 ): Promise<CheckResult | null> {
@@ -94,6 +96,8 @@ export async function runCheck(
 		case "heartbeat": {
 			const cfg = parseJson<HeartbeatConfig>(m.config, { period_s: 3600, grace_s: 300 });
 			const deadline = (cfg.period_s + cfg.grace_s) * 1000;
+			// A reported failure stands until the job reports success, however recent the ping is.
+			if (m.ping_failure) return { ok: false, latency_ms: null, message: m.ping_failure };
 			if (!m.last_ping_at) {
 				// Never pinged: pending until one full period + grace has passed since creation.
 				if (now - m.created_at < deadline) return null;
